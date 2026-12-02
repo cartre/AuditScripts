@@ -1,96 +1,96 @@
-<#
-.SYNOPSIS
-  Windows 11 comprehensive audit and limited baseline fixes for CyberPatriot and Oklahoma Cup.
-.DESCRIPTION
-  Runs the original 31 audit checks, enables existing firewall profiles and
-  selected auditing subcategories, and verifies the results. Writes one TXT
-  report next to this script in Results and opens it in Notepad.
-  Does not delete users, remove software, alter passwords, exclusions, RDP,
-  shares, or services. Check the image README before running.
-.PARAMETER Deep
-  Also search common user/data folders for suspicious filenames (slower).
-#>
-[CmdletBinding()]
-param([switch]$Deep)
+#!/usr/bin/env bash
+# Linux Competition Security Audit
+# Targets: Debian, Ubuntu, Linux Mint and other similar systemd-based Linux distributions.
+# READ-ONLY: Does NOT change users, packages, settings, services, or security controls.
+# The only file written is this script's timestamped audit report.
+# Usage: sudo bash Linux-Competition-Audit.sh
+# Optional: sudo bash Linux-Competition-Audit.sh --deep
+# Optional: sudo AUDIT_OUTPUT_DIR=/path/to/existing/folder bash Linux-Competition-Audit.sh
 
-$ErrorActionPreference = 'Continue'
-$started = Get-Date
-$desktop = [Environment]::GetFolderPath('Desktop')
-if (-not (Test-Path -LiteralPath $desktop)) { $desktop = (Get-Location).Path }
-$baseDir = if ($PSScriptRoot) { $PSScriptRoot } else { $desktop }
-$resultsDir = Join-Path $baseDir 'Results'
-if (-not (Test-Path -LiteralPath $resultsDir)) { New-Item -Path $resultsDir -ItemType Directory -Force | Out-Null }
-$report = Join-Path $resultsDir ('Windows11-Audit-v2-{0}-{1}.txt' -f $env:COMPUTERNAME,(Get-Date -Format 'yyyyMMdd-HHmmss'))
-$script:findings = New-Object 'System.Collections.Generic.List[string]'
-$script:changeLog = New-Object 'System.Collections.Generic.List[string]'
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
+set -o pipefail
+export LC_ALL=C
+umask 077
 
-function Write-Report {
-    param([string]$Text)
-    Add-Content -LiteralPath $script:report -Value $Text -Encoding UTF8
-}
-function Add-Finding { param([string]$Status, [string]$Message)
-    [void]$script:findings.Add(('[{0}] {1}' -f $Status, $Message))
-}
-function Record-Change { param([string]$Status, [string]$Message)
-    [void]$script:changeLog.Add(('[{0}] {1}' -f $Status, $Message))
-}
-function Invoke-Check {
-    param([string]$Title, [scriptblock]$Check)
-    Write-Host ('[+] {0}' -f $Title)
-    Write-Report ''
-    Write-Report ('=' * 70)
-    Write-Report $Title
-    Write-Report ('=' * 70)
-    try {
-        $result = & $Check 2>&1 | Out-String -Width 260
-        if ([string]::IsNullOrWhiteSpace($result)) { $result = '(none found, unavailable, or no output)' }
-        Write-Report $result.TrimEnd()
-    } catch {
-        Write-Report ('[ERROR] {0}' -f $_.Exception.Message)
-    }
-}
-function Read-Registry {
-    param([string]$Path, [string[]]$Names)
-    foreach ($name in $Names) {
-        try {
-            $properties = Get-ItemProperty -LiteralPath $Path -ErrorAction Stop
-            $property = $properties.PSObject.Properties[$name]
-            $value = if ($null -eq $property) { '<not set>' } else { $property.Value -join ', ' }
-        } catch { $value = '<key missing>' }
-        [pscustomobject]@{Setting=$name;Value=$value;Path=$Path}
-    }
-}
-function Get-Software {
-    $paths = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-    Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName } |
-        Select-Object DisplayName,DisplayVersion,Publisher,InstallLocation |
-        Sort-Object DisplayName -Unique
-}
+DEEP=0
+case "${1:-}" in
+    "") ;;
+    --deep) DEEP=1 ;;
+    -h|--help)
+        printf 'Usage: sudo bash %s [--deep]\n' "${0##*/}"
+        printf 'Read-only security audit. Saves one text report to your Desktop (or home directory).\n'
+        exit 0
+        ;;
+    *) printf 'Unrecognized argument: %s\n' "$1" >&2; exit 2 ;;
+esac
 
-Write-Report 'WINDOWS 11 SECURITY AUDIT v2 - AUDIT + LIMITED AUTOMATIC FIXES'
-Write-Report ('Started: {0}' -f $started)
-Write-Report ('Computer: {0}' -f $env:COMPUTERNAME)
-Write-Report ('User: {0}' -f [Security.Principal.WindowsIdentity]::GetCurrent().Name)
-Write-Report ('Administrator: {0}' -f $admin)
-Write-Report ('PowerShell: {0}' -f $PSVersionTable.PSVersion)
-Write-Report ('Deep search: {0}' -f [bool]$Deep)
-Write-Report 'IMPORTANT: The README determines which users, services, and applications are authorized.'
-Write-Report 'Changes: enable firewall profiles and selected advanced auditing policies. No deletions or service changes.'
-if (-not $admin) {
-    Write-Warning 'Not running as Administrator. Some checks may be incomplete.'
-    Write-Report 'WARNING: Run PowerShell as Administrator for the fullest report.'
+AUDIT_USER="${SUDO_USER:-$(id -un)}"
+AUDIT_HOME="$(getent passwd "$AUDIT_USER" 2>/dev/null | awk -F: 'NR==1 {print $6}')"
+[ -d "$AUDIT_HOME" ] || AUDIT_HOME="$HOME"
+OUTPUT_DIR="${AUDIT_OUTPUT_DIR:-}"
+if [ -z "$OUTPUT_DIR" ]; then
+    if [ -d "$AUDIT_HOME/Desktop" ]; then
+        OUTPUT_DIR="$AUDIT_HOME/Desktop"
+    else
+        OUTPUT_DIR="$AUDIT_HOME"
+    fi
+fi
+if [ ! -d "$OUTPUT_DIR" ]; then
+    printf 'Output directory does not exist: %s\n' "$OUTPUT_DIR" >&2
+    exit 1
+fi
+STAMP="$(date +'%Y%m%d_%H%M%S')"
+HOST_SAFE="$(hostname 2>/dev/null | tr -cd '[:alnum:]_.-' | cut -c 1-48)"
+[ -n "$HOST_SAFE" ] || HOST_SAFE=linux
+REPORT="$(mktemp "$OUTPUT_DIR/Linux-Audit-${HOST_SAFE}-${STAMP}-XXXXXX.txt")" || exit 1
+
+# The report is readable by the regular desktop user even when launched via sudo.
+finish() {
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        chown -- "$SUDO_USER" "$REPORT" 2>/dev/null || true
+    fi
+}
+trap finish EXIT
+exec > >(tee -a "$REPORT") 2>&1
+
+section() { printf '\n\n========================================================================\n%s\n========================================================================\n' "$1"; }
+subsection() { printf '\n--- %s ---\n' "$1"; }
+note() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[REVIEW] %s\n' "$1"; }
+
+# Each check captures failures without stopping the remainder of the audit.
+run() {
+    local label="$1" status
+    shift
+    subsection "$label"
+    if ! command -v "$1" >/dev/null 2>&1; then
+        note "Command unavailable: $1"
+        return 0
+    fi
+    "$@" 2>&1
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        note "Command exited with status $status (possibly unsupported or permission-limited)."
+    fi
+    return 0
 }
 
-# LIMITED FIXES: run once, no prompts; native commands checked by exit code.
-Invoke-Check '00A - Firewall before/after (automatic baseline)' {
-    $before = @(Get-NetFirewallProfile -ErrorAction Stop)
-    'BEFORE:'
-    $before | Select-Object Name,Enabled,DefaultInboundAction,DefaultOutboundAction | Format-Table -AutoSize
-    if (-not $admin) {
+# Read-only output-limited filesystem search. Timeout prevents long VM stalls.
+limited_find() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${seconds}s" find "$@" 2>/dev/null | head -n 100
+    else
+        find "$@" 2>/dev/null | head -n 100
+    fi
+    return 0
+}
+
+show_config_keys() {
+    local file="$1" pattern="$2"
+    if [ -r "$file" ]; then
+        grep -nEi "$pattern" "$file" 2>/dev/null | head -n 100 || true
+    else
+        note "Not present or not readable: $file"
+    fi
+}
